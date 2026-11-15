@@ -34,7 +34,36 @@ var (
 	mmdbUrl    string
 	geoSiteUrl string
 	asnUrl     string
+
+	// Set by SetVerifyOnInit(false); see its doc comment.
+	verifyOnInitSkip atomic.Bool
 )
+
+// SetVerifyOnInit controls whether InitGeoSite / InitGeoIP / InitASN check the
+// database files the first time a config mentions them.
+//
+// That check is not a header read: GeoSite goes through
+// LoadGeoSiteMatcher("CN") and GeoIP through LoadGeoIPMatcher("CN"), both of
+// which parse the whole file and keep the result in a process-lifetime cache
+// even when no rule in the config ever asks for "CN". On a packet-tunnel
+// extension, where the kernel enforces a resident-size ceiling by killing the
+// process, that is a spike the size of the database bought for nothing.
+//
+// Turning it off is only safe for a caller that already verified every write of
+// those files. The FlClash core downloads each one itself and verifies the
+// bytes before renaming them into place (core/geo.go installDatabase), so
+// nothing unverified ever reaches these functions.
+func SetVerifyOnInit(enabled bool) {
+	verifyOnInitSkip.Store(!enabled)
+}
+
+// verifyOnInit is Verify, skipped when the caller already checked the file.
+func verifyOnInit(name string) error {
+	if verifyOnInitSkip.Load() {
+		return nil
+	}
+	return Verify(name)
+}
 
 func GeoIpUrl() string {
 	return geoIpUrl
@@ -100,7 +129,7 @@ func InitGeoSite() error {
 		initGeoSite = false
 	}
 	if !initGeoSite {
-		if err := Verify(C.GeositeName); err != nil {
+		if err := verifyOnInit(C.GeositeName); err != nil {
 			log.Warnln("GeoSite.dat invalid, remove and download: %s", err)
 			if err := os.Remove(C.Path.GeoSite()); err != nil {
 				return fmt.Errorf("can't remove invalid GeoSite.dat: %s", err.Error())
@@ -129,7 +158,7 @@ func InitGeoIP() error {
 		}
 
 		if initGeoIP != 1 {
-			if err := Verify(C.GeoipName); err != nil {
+			if err := verifyOnInit(C.GeoipName); err != nil {
 				log.Warnln("GeoIP.dat invalid, remove and download: %s", err)
 				if err := os.Remove(C.Path.GeoIP()); err != nil {
 					return fmt.Errorf("can't remove invalid GeoIP.dat: %s", err.Error())
@@ -151,7 +180,7 @@ func InitGeoIP() error {
 	}
 
 	if initGeoIP != 2 {
-		if !mmdb.Verify(C.Path.MMDB()) {
+		if !verifyOnInitSkip.Load() && !mmdb.Verify(C.Path.MMDB()) {
 			log.Warnln("MMDB invalid, remove and download")
 			if err := os.Remove(C.Path.MMDB()); err != nil {
 				return fmt.Errorf("can't remove invalid MMDB: %s", err.Error())
@@ -178,7 +207,7 @@ func InitASN() error {
 		initASN = false
 	}
 	if !initASN {
-		if !mmdb.Verify(C.Path.ASN()) {
+		if !verifyOnInitSkip.Load() && !mmdb.Verify(C.Path.ASN()) {
 			log.Warnln("ASN invalid, remove and download")
 			if err := os.Remove(C.Path.ASN()); err != nil {
 				return fmt.Errorf("can't remove invalid ASN: %s", err.Error())
