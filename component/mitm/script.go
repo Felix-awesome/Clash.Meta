@@ -75,9 +75,15 @@ type ScriptResult struct {
 // $done or by editing $request/$response in place, are returned so the caller
 // can apply them.
 func (e *ScriptEngine) RunScript(script string, req *http.Request, resp *http.Response) (*ScriptResult, error) {
+	return e.RunScriptStage(script, "", req, resp)
+}
+
+// RunScriptStage evaluates script against req/resp, skipping body buffering
+// when stage is StageHeader so header-only scripts never load large bodies.
+func (e *ScriptEngine) RunScriptStage(script, stage string, req *http.Request, resp *http.Response) (*ScriptResult, error) {
 	vm := goja.New()
 
-	state, timers, err := e.injectGlobals(vm, req, resp)
+	state, timers, err := e.injectGlobals(vm, stage, req, resp)
 	if err != nil {
 		return nil, err
 	}
@@ -157,15 +163,21 @@ func exportMap(v goja.Value) map[string]interface{} {
 // the state the caller needs to detect edits made in place.
 func (e *ScriptEngine) injectGlobals(
 	vm *goja.Runtime,
+	stage string,
 	req *http.Request,
 	resp *http.Response,
 ) (*scriptState, *timerQueue, error) {
 	state := &scriptState{}
+	needBody := stage != StageHeader
 
 	reqObj := vm.NewObject()
 	if req != nil {
-		body, restored := readScriptBody(req.Body)
-		req.Body = restored
+		var body string
+		if needBody {
+			var restored io.ReadCloser
+			body, restored = readScriptBody(req.Body)
+			req.Body = restored
+		}
 		state.reqURL = req.URL.String()
 		state.reqMethod = req.Method
 		state.reqHeaders = headerToMap(req.Header)
@@ -181,8 +193,12 @@ func (e *ScriptEngine) injectGlobals(
 
 	respObj := vm.NewObject()
 	if resp != nil {
-		body, restored := readScriptBody(resp.Body)
-		resp.Body = restored
+		var body string
+		if needBody {
+			var restored io.ReadCloser
+			body, restored = readScriptBody(resp.Body)
+			resp.Body = restored
+		}
 		state.respStatus = resp.StatusCode
 		state.respHeaders = headerToMap(resp.Header)
 		state.respBody = body
@@ -194,6 +210,11 @@ func (e *ScriptEngine) injectGlobals(
 		_ = respObj.Set("body", body)
 	}
 	_ = vm.Set("$response", respObj)
+
+	envObj := vm.NewObject()
+	_ = envObj.Set("system", "iOS")
+	_ = envObj.Set("source", "FlClashPlus")
+	_ = vm.Set("$environment", envObj)
 
 	// $done(obj) is the exit seam: the script calls it to short-circuit or
 	// return rewritten values. We capture its argument into $__done.
@@ -363,7 +384,7 @@ func (e *ScriptEngine) fetch(vm *goja.Runtime, options goja.Value) goja.Value {
 	}
 	defer resp.Body.Close()
 
-	payload, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRewriteBody))
+	payload, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRewriteBodyBytes()))
 	if readErr != nil {
 		_ = reject(vm.NewGoError(readErr))
 		return vm.ToValue(promise)
@@ -387,6 +408,12 @@ func (e *ScriptEngine) httpClient() *http.Client {
 			Timeout: scriptFetchTimeout,
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					global.mu.RLock()
+					customDial := global.dial
+					global.mu.RUnlock()
+					if customDial != nil {
+						return customDial(network, addr)
+					}
 					return dialer.DialContext(ctx, network, addr)
 				},
 				ForceAttemptHTTP2:   true,

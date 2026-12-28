@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"regexp"
 	"strings"
+	"time"
 
+	"github.com/dlclark/regexp2"
 	"github.com/itchyny/gojq"
 )
 
@@ -74,8 +76,9 @@ const (
 // The optional "url" marker is accepted so that the Quantumult X form and the
 // plain "<url> <action>" form parse the same way.
 type Rule struct {
-	// Pattern is the compiled URL regular expression.
-	Pattern *regexp.Regexp
+	// Pattern is the compiled URL regular expression (nil when PCRE fallback is used).
+	Pattern  *regexp.Regexp
+	pattern2 *regexp2.Regexp
 	// Raw is the original pattern text, kept for diagnostics and for deciding
 	// whether a host is worth intercepting at all.
 	Raw string
@@ -84,7 +87,8 @@ type Rule struct {
 	Line string
 	// HeaderPattern is the header block expression of a url-and-header rule,
 	// or nil when the rule only matches on the URL.
-	HeaderPattern *regexp.Regexp
+	HeaderPattern  *regexp.Regexp
+	headerPattern2 *regexp2.Regexp
 	// Action is the effect to apply on a match.
 	Action Action
 	// Target is the side a header, body or script rule applies to.
@@ -97,7 +101,8 @@ type Rule struct {
 	// Arg2 is the header value of a name/value header rule.
 	Arg2 string
 	// Match is the expression a header or body rewrite replaces.
-	Match *regexp.Regexp
+	Match  *regexp.Regexp
+	match2 *regexp2.Regexp
 	// Replace is the replacement of a header or body rewrite, or the file name
 	// of an echo-response rule. "$1" style group references are passed to Go's
 	// regexp, which understands them.
@@ -180,12 +185,12 @@ func ParseRule(line string) (*Rule, error) {
 	if patternText == "" {
 		return nil, &parseError{line, "expected at least a pattern and an action"}
 	}
-	pattern, err := regexp.Compile(patternText)
+	pattern, pattern2, err := compilePattern(patternText)
 	if err != nil {
 		return nil, &parseError{line, "invalid pattern: " + err.Error()}
 	}
 
-	rule := &Rule{Pattern: pattern, Raw: patternText, Line: line}
+	rule := &Rule{Pattern: pattern, pattern2: pattern2, Raw: patternText, Line: line}
 	rule.hostProbe = compileHostProbe(patternText)
 
 	rest = strings.TrimSpace(rest)
@@ -202,7 +207,7 @@ func ParseRule(line string) (*Rule, error) {
 		if headerText == "" {
 			return nil, &parseError{line, "url-and-header requires a header pattern"}
 		}
-		rule.HeaderPattern, err = regexp.Compile(headerText)
+		rule.HeaderPattern, rule.headerPattern2, err = compilePattern(headerText)
 		if err != nil {
 			return nil, &parseError{line, "invalid header pattern: " + err.Error()}
 		}
@@ -215,7 +220,7 @@ func ParseRule(line string) (*Rule, error) {
 	switch action {
 	case "":
 		return nil, &parseError{line, "expected an action"}
-	case "reject":
+	case "reject", "reject-no-drop", "reject-drop":
 		rule.Action = ActionReject
 	case "reject-200":
 		rule.Action = ActionReject200
@@ -249,10 +254,10 @@ func ParseRule(line string) (*Rule, error) {
 		match, replace, repeated := cutRepeatedAction(args, action)
 		if repeated {
 			rule.Action = ActionHeaderRewrite
-			if rule.Match, err = compileRewrite(line, match); err != nil {
+			if rule.Match, rule.match2, err = compileRewrite(line, match); err != nil {
 				return nil, err
 			}
-			rule.Replace = expandGroupRefs(replace)
+			rule.Replace = unescapeHeaderReplacement(expandGroupRefs(replace))
 			break
 		}
 		fields := strings.Fields(args)
@@ -272,7 +277,7 @@ func ParseRule(line string) (*Rule, error) {
 			return nil, &parseError{line, action + " requires a match and a replacement"}
 		}
 		rule.Action = ActionBodyRewrite
-		if rule.Match, err = compileRewrite(line, match); err != nil {
+		if rule.Match, rule.match2, err = compileRewrite(line, match); err != nil {
 			return nil, err
 		}
 		rule.Replace = expandGroupRefs(replace)
@@ -327,20 +332,72 @@ func ParseRule(line string) (*Rule, error) {
 
 // Matches reports whether the rule's URL pattern matches.
 func (r *Rule) Matches(url string) bool {
-	return r.Pattern.MatchString(url)
+	if r.Pattern != nil {
+		return r.Pattern.MatchString(url)
+	}
+	if r.pattern2 != nil {
+		ok, _ := r.pattern2.MatchString(url)
+		return ok
+	}
+	return false
+}
+
+// MatchesHeader reports whether the rule's url-and-header expression matches.
+func (r *Rule) MatchesHeader(headerBlock string) bool {
+	if r.HeaderPattern != nil {
+		return r.HeaderPattern.MatchString(headerBlock)
+	}
+	if r.headerPattern2 != nil {
+		ok, _ := r.headerPattern2.MatchString(headerBlock)
+		return ok
+	}
+	return true
+}
+
+func (r *Rule) hasHeaderPattern() bool {
+	return r.HeaderPattern != nil || r.headerPattern2 != nil
+}
+
+// expandRedirect expands $1/$2 capture group references in a 302/307 target.
+func (r *Rule) expandRedirect(url string) string {
+	if !strings.Contains(r.Arg, "$") {
+		return r.Arg
+	}
+	replacement := expandGroupRefs(r.Arg)
+	if r.Pattern != nil {
+		return r.Pattern.ReplaceAllString(url, replacement)
+	}
+	if r.pattern2 != nil {
+		if out, err := r.pattern2.Replace(url, r.Arg, -1, -1); err == nil {
+			return out
+		}
+	}
+	return r.Arg
+}
+
+func (r *Rule) replaceMatchString(input string) string {
+	if r.Match != nil {
+		return r.Match.ReplaceAllString(input, r.Replace)
+	}
+	if r.match2 != nil {
+		if out, err := r.match2.Replace(input, r.Replace, -1, -1); err == nil {
+			return out
+		}
+	}
+	return input
 }
 
 // MatchesRequest reports whether the rule applies to a request, taking the
 // url-and-header header expression into account. The header block is only
 // evaluated when the URL matched first, exactly as Quantumult X does it.
 func (r *Rule) MatchesRequest(url, headerBlock string) bool {
-	if !r.Pattern.MatchString(url) {
+	if !r.Matches(url) {
 		return false
 	}
-	if r.HeaderPattern == nil {
+	if !r.hasHeaderPattern() {
 		return true
 	}
-	return r.HeaderPattern.MatchString(headerBlock)
+	return r.MatchesHeader(headerBlock)
 }
 
 // rewriteBody applies a body rewrite or a jq query to a body, reporting
@@ -348,14 +405,21 @@ func (r *Rule) MatchesRequest(url, headerBlock string) bool {
 func (r *Rule) rewriteBody(data []byte) ([]byte, bool) {
 	switch r.Action {
 	case ActionBodyRewrite:
-		if r.Match == nil {
-			return nil, false
+		if r.Match != nil {
+			updated := r.Match.ReplaceAll(data, []byte(r.Replace))
+			if bytes.Equal(updated, data) {
+				return nil, false
+			}
+			return updated, true
 		}
-		updated := r.Match.ReplaceAll(data, []byte(r.Replace))
-		if bytes.Equal(updated, data) {
-			return nil, false
+		if r.match2 != nil {
+			updated, err := r.match2.Replace(string(data), r.Replace, -1, -1)
+			if err != nil || updated == string(data) {
+				return nil, false
+			}
+			return []byte(updated), true
 		}
-		return updated, true
+		return nil, false
 	case ActionJSONQuery:
 		if r.Query == nil {
 			return nil, false
@@ -468,7 +532,13 @@ func (p *Parsed) applyMitmSetting(key, value string) {
 		return
 	}
 	for _, host := range strings.Split(value, ",") {
-		if host = strings.TrimSpace(host); host != "" {
+		host = strings.TrimSpace(host)
+		for _, prefix := range []string{"%APPEND%", "%INSERT%"} {
+			if strings.HasPrefix(strings.ToUpper(host), prefix) {
+				host = strings.TrimSpace(host[len(prefix):])
+			}
+		}
+		if host != "" {
 			p.Hostnames = append(p.Hostnames, host)
 		}
 	}
@@ -486,16 +556,43 @@ func cutRepeatedAction(args, action string) (match, replacement string, ok bool)
 	return strings.TrimSpace(args[:loc[0]]), strings.TrimSpace(args[loc[1]:]), true
 }
 
+const regexp2MatchTimeout = 250 * time.Millisecond
+
+func compilePattern(expression string) (*regexp.Regexp, *regexp2.Regexp, error) {
+	if re, err := regexp.Compile(expression); err == nil {
+		return re, nil, nil
+	} else {
+		re2, err2 := regexp2.Compile(expression, regexp2.RE2)
+		if err2 != nil {
+			re2, err2 = regexp2.Compile(expression, regexp2.None)
+		}
+		if err2 != nil {
+			return nil, nil, err
+		}
+		re2.MatchTimeout = regexp2MatchTimeout
+		return nil, re2, nil
+	}
+}
+
 // compileRewrite compiles the match half of a header or body rewrite.
-func compileRewrite(line, expression string) (*regexp.Regexp, error) {
+func compileRewrite(line, expression string) (*regexp.Regexp, *regexp2.Regexp, error) {
 	if expression == "" {
-		return nil, &parseError{line, "empty rewrite expression"}
+		return nil, nil, &parseError{line, "empty rewrite expression"}
 	}
-	compiled, err := regexp.Compile(expression)
+	re, re2, err := compilePattern(expression)
 	if err != nil {
-		return nil, &parseError{line, "invalid rewrite expression: " + err.Error()}
+		return nil, nil, &parseError{line, "invalid rewrite expression: " + err.Error()}
 	}
-	return compiled, nil
+	return re, re2, nil
+}
+
+// unescapeHeaderReplacement converts literal \r and \n sequences written in
+// Quantumult X header rewrite rules into actual CR/LF bytes.
+func unescapeHeaderReplacement(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	return strings.NewReplacer(`\r`, "\r", `\n`, "\n").Replace(s)
 }
 
 // compileJSONQuery compiles the jq half of a jsonjq rewrite.
@@ -529,6 +626,17 @@ func compileHostProbe(pattern string) *regexp.Regexp {
 	}
 	if i := strings.Index(text, "/"); i >= 0 {
 		text = text[:i]
+	}
+	text = strings.TrimSuffix(text, `\`)
+	// A pattern like "(sdk|wb)app\.uve\.weibo\.com(/a|/b)" leaves an unclosed
+	// "(" after cutting at "/". Drop any trailing unmatched "(" so the host
+	// portion compiles cleanly.
+	for strings.Count(text, "(") > strings.Count(text, ")") {
+		idx := strings.LastIndex(text, "(")
+		if idx < 0 {
+			break
+		}
+		text = text[:idx]
 	}
 	text = strings.TrimSuffix(text, `\`)
 	if text == "" {

@@ -2,6 +2,8 @@ package mitm
 
 import (
 	"bufio"
+	"compress/flate"
+	"compress/gzip"
 	"crypto/tls"
 	"io"
 	"net"
@@ -12,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/andybalholm/brotli"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -71,6 +74,7 @@ func (in *Interceptor) Hijack(clientConn net.Conn, hostPort string) {
 			Leaf:        cert,
 		}},
 		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
 	}
 
 	tlsConn := tls.Server(clientConn, tlsConfig)
@@ -79,25 +83,42 @@ func (in *Interceptor) Hijack(clientConn net.Conn, hostPort string) {
 		return
 	}
 
-	in.serveHTTP(tlsConn, hostPort)
+	in.serveHTTP(tlsConn, hostPort, "https")
 }
 
-func (in *Interceptor) serveHTTP(conn net.Conn, hostPort string) {
+// HijackHTTP intercepts a plain HTTP connection and runs the same rewrite
+// pipeline without TLS termination.
+func (in *Interceptor) HijackHTTP(clientConn net.Conn, hostPort string) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Errorln("[MITM] %s plain HTTP interception failed: %v\n%s", hostPort, r, debug.Stack())
+			_ = clientConn.Close()
+		}
+	}()
+	in.serveHTTP(clientConn, hostPort, "http")
+}
+
+func (in *Interceptor) serveHTTP(conn net.Conn, hostPort, scheme string) {
 	defer conn.Close()
 
-	client := &http.Client{
-		Transport: &http.Transport{
-			Dial: func(network, addr string) (net.Conn, error) {
-				if in.DialUpstream != nil {
-					return in.DialUpstream(network, addr)
-				}
-				return net.DialTimeout(network, addr, 15*time.Second)
-			},
-			DisableKeepAlives:     true,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-			ForceAttemptHTTP2:     false,
+	transport := &http.Transport{
+		Dial: func(network, addr string) (net.Conn, error) {
+			if in.DialUpstream != nil {
+				return in.DialUpstream(network, addr)
+			}
+			return net.DialTimeout(network, addr, 15*time.Second)
 		},
+		MaxIdleConns:          2,
+		MaxIdleConnsPerHost:   2,
+		IdleConnTimeout:       15 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ForceAttemptHTTP2:     false,
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -111,13 +132,18 @@ func (in *Interceptor) serveHTTP(conn net.Conn, hostPort string) {
 			return
 		}
 
-		// Reconstruct the absolute URL from the Host header, since a decrypted
+		// Reconstruct the absolute URL from the Host header, since an
 		// origin-form request has no scheme or host in its RequestURI.
-		req.URL.Scheme = "https"
-		req.URL.Host = req.Host
+		if req.URL.Scheme == "" {
+			req.URL.Scheme = scheme
+		}
+		if req.Host == "" {
+			req.Host = hostPort
+		}
+		if req.URL.Host == "" {
+			req.URL.Host = req.Host
+		}
 		req.RequestURI = ""
-		// The request log reports the exchange the client asked for, so the
-		// request line is taken before a rule gets to rewrite it.
 		method, url := req.Method, req.URL.String()
 		req, hits := withHitLog(req)
 		written := &countingWriter{writer: conn}
@@ -133,8 +159,12 @@ func (in *Interceptor) serveHTTP(conn net.Conn, hostPort string) {
 			}
 		}
 
-		// Re-originate upstream.
+		// Re-originate upstream. Deleting Accept-Encoding lets Go's Transport
+		// request gzip automatically and transparently decompress the response
+		// so response-body, jsonjq, and JS scripts see plaintext instead of
+		// compressed binary bytes.
 		upstreamReq := req.Clone(req.Context())
+		upstreamReq.Header.Del("Accept-Encoding")
 		resp, err := client.Do(upstreamReq)
 		if err != nil {
 			failure := errorResponse(http.StatusBadGateway)
@@ -142,6 +172,8 @@ func (in *Interceptor) serveHTTP(conn net.Conn, hostPort string) {
 			reportHit(hits, start, method, url, failure, uploadOf(req), written.bytes)
 			return
 		}
+
+		decompressResponse(resp)
 
 		if in.Handler != nil {
 			resp = in.Handler.OnResponse(resp)
@@ -153,6 +185,58 @@ func (in *Interceptor) serveHTTP(conn net.Conn, hostPort string) {
 			return
 		}
 	}
+}
+
+// decompressResponse wraps a still-compressed upstream body (gzip, deflate, br)
+// so response rewrites and scripts always inspect plain bytes.
+func decompressResponse(resp *http.Response) {
+	if resp == nil || resp.Body == nil || resp.Body == http.NoBody {
+		return
+	}
+	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if enc == "" || enc == "identity" {
+		return
+	}
+	var decoded io.ReadCloser
+	switch enc {
+	case "gzip":
+		gr, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return
+		}
+		decoded = &wrappedReadCloser{Reader: gr, closeFn: func() error {
+			_ = gr.Close()
+			return resp.Body.Close()
+		}}
+	case "deflate":
+		fr := flate.NewReader(resp.Body)
+		decoded = &wrappedReadCloser{Reader: fr, closeFn: func() error {
+			_ = fr.Close()
+			return resp.Body.Close()
+		}}
+	case "br":
+		br := brotli.NewReader(resp.Body)
+		decoded = &wrappedReadCloser{Reader: br, closeFn: resp.Body.Close}
+	default:
+		return
+	}
+	resp.Body = decoded
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Del("Content-Length")
+	resp.ContentLength = -1
+	resp.Uncompressed = true
+}
+
+type wrappedReadCloser struct {
+	io.Reader
+	closeFn func() error
+}
+
+func (w *wrappedReadCloser) Close() error {
+	if w.closeFn != nil {
+		return w.closeFn()
+	}
+	return nil
 }
 
 // uploadOf is the size the client sent for one exchange. A request carrying no
@@ -206,10 +290,11 @@ func errorResponse(code int) *http.Response {
 // Set is a concurrency-safe collection of compiled rules plus the CA that
 // signs certificates for intercepted connections.
 type Set struct {
-	mu        sync.RWMutex
-	rules     []*Rule
-	byTarget  map[Target][]*Rule
-	hostnames []*regexp.Regexp
+	mu               sync.RWMutex
+	rules            []*Rule
+	byTarget         map[Target][]*Rule
+	hostnames        []*regexp.Regexp
+	excludeHostnames []*regexp.Regexp
 }
 
 // NewSet builds an empty rule set.
@@ -232,11 +317,22 @@ func (s *Set) Replace(rules []*Rule) {
 }
 
 // SetHostnames installs the interception allow-list of a "[mitm]" section.
-// Patterns may use the "*" and "?" wildcards Quantumult X accepts. An empty
-// list restores the default, which is to decide from the rules themselves.
+// Patterns may use the "*" and "?" wildcards Quantumult X accepts; a leading
+// "-" excludes matching hosts from interception.
 func (s *Set) SetHostnames(patterns []string) {
 	compiled := make([]*regexp.Regexp, 0, len(patterns))
+	excluded := make([]*regexp.Regexp, 0)
 	for _, pattern := range patterns {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			continue
+		}
+		if strings.HasPrefix(pattern, "-") {
+			if re := wildcardPattern(pattern[1:]); re != nil {
+				excluded = append(excluded, re)
+			}
+			continue
+		}
 		if re := wildcardPattern(pattern); re != nil {
 			compiled = append(compiled, re)
 		}
@@ -244,6 +340,7 @@ func (s *Set) SetHostnames(patterns []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.hostnames = compiled
+	s.excludeHostnames = excluded
 }
 
 // HeaderRules returns the name/value header rules for a side, or nil.
@@ -260,11 +357,12 @@ func (s *Set) ReferencesHost(host string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	// The "[mitm]" hostname list adds hosts but never narrows what the rules
-	// ask for. A rule set copied out of a Quantumult X configuration carries a
-	// list generated from its own rules, and that list routinely lags behind
-	// edits; letting it veto a rule would make the rule silently dead. A host
-	// is decrypted when either the list or a rule mentions it.
+	for _, pattern := range s.excludeHostnames {
+		if pattern.MatchString(host) {
+			return false
+		}
+	}
+
 	for _, pattern := range s.hostnames {
 		if pattern.MatchString(host) {
 			return true

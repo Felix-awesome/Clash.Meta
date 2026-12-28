@@ -85,18 +85,29 @@ func TestPeekedConnReplaysBufferedBytes(t *testing.T) {
 		_, _ = clientConn.Write([]byte("hello"))
 	}()
 
-	reader := bufio.NewReaderSize(serverConn, maxClientHello)
+	reader := peekReaderPool.Get().(*bufio.Reader)
+	reader.Reset(serverConn)
 	if _, err := reader.Peek(2); err != nil {
 		t.Fatalf("peek: %v", err)
 	}
 
-	conn := &peekedConn{Conn: serverConn, reader: reader}
+	conn := releasePeekReader(serverConn, reader)
+	rc, ok := conn.(*replayConn)
+	if !ok {
+		t.Fatalf("expected *replayConn, got %T", conn)
+	}
+	if rc.ReaderReplaceable() {
+		t.Fatal("expected ReaderReplaceable to be false before draining")
+	}
 	got := make([]byte, 5)
 	if _, err := io.ReadFull(conn, got); err != nil {
 		t.Fatalf("read: %v", err)
 	}
 	if string(got) != "hello" {
 		t.Fatalf("expected the peeked bytes to be replayed, got %q", got)
+	}
+	if !rc.ReaderReplaceable() {
+		t.Fatal("expected ReaderReplaceable to be true after draining")
 	}
 }
 

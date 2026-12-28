@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,11 +18,15 @@ import (
 	"github.com/metacubex/mihomo/constant"
 )
 
-// maxRewriteBody bounds how much of a body is held in memory while a rewrite
-// or a script runs. Anything larger is forwarded untouched: a video stream is
-// not something a rewrite rule can meaningfully edit, and buffering it would
-// cost the connection.
-const maxRewriteBody = 8 << 20
+// maxRewriteBodyBytes bounds how much of a body is held in memory while a
+// rewrite or script runs. iOS NetworkExtension runs under a 50 MiB jetsam
+// ceiling, so it uses a tighter 2 MiB limit than desktop/Android.
+func maxRewriteBodyBytes() int64 {
+	if runtime.GOOS == "ios" {
+		return 2 << 20
+	}
+	return 8 << 20
+}
 
 // ScriptRunner executes the script a rule references. A nil runner means
 // script rules are skipped, which is how the fixed-action handler behaves when
@@ -162,7 +167,10 @@ func (s *Set) RewriteResponse(resp *http.Response, scripts ScriptRunner) {
 				head.invalidate()
 			}
 		case ActionScriptResponse:
-			if scripts == nil || !hasBody {
+			if scripts == nil {
+				continue
+			}
+			if rule.Stage != StageHeader && !hasBody {
 				continue
 			}
 			result, err := scripts.RunScript(rule, resp.Request, resp)
@@ -187,13 +195,13 @@ func (s *Set) snapshotRules() []*Rule {
 // matchesRule reports whether a rule applies, rendering the header block only
 // when the rule actually needs it.
 func matchesRule(rule *Rule, url string, head *headCache) bool {
-	if rule.HeaderPattern == nil {
-		return rule.Pattern.MatchString(url)
+	if !rule.hasHeaderPattern() {
+		return rule.Matches(url)
 	}
-	if !rule.Pattern.MatchString(url) {
+	if !rule.Matches(url) {
 		return false
 	}
-	return rule.HeaderPattern.MatchString(head.get())
+	return rule.MatchesHeader(head.get())
 }
 
 // headCache renders the raw head of an exchange at most once per rule that
@@ -360,7 +368,7 @@ func writeHeaderLines(b *strings.Builder, h http.Header, contentLength int64) {
 // "GET /api") as well as any header. It reports whether the head changed.
 func applyRequestHeaderRewrite(req *http.Request, rule *Rule) bool {
 	before := requestHead(req)
-	after := rule.Match.ReplaceAllString(before, rule.Replace)
+	after := rule.replaceMatchString(before)
 	if after == before {
 		return false
 	}
@@ -390,7 +398,7 @@ func applyRequestHeaderRewrite(req *http.Request, rule *Rule) bool {
 // headers, then parses the result back. It reports whether the head changed.
 func applyResponseHeaderRewrite(resp *http.Response, rule *Rule) bool {
 	before := responseHead(resp)
-	after := rule.Match.ReplaceAllString(before, rule.Replace)
+	after := rule.replaceMatchString(before)
 	if after == before {
 		return false
 	}
@@ -417,8 +425,9 @@ func readBody(body io.ReadCloser) ([]byte, bool) {
 		return nil, true
 	}
 	defer body.Close()
-	data, err := io.ReadAll(io.LimitReader(body, maxRewriteBody+1))
-	if err != nil || len(data) > maxRewriteBody {
+	limit := maxRewriteBodyBytes()
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil || int64(len(data)) > limit {
 		return nil, false
 	}
 	return data, true
@@ -431,11 +440,12 @@ func bufferBody(body io.ReadCloser) (data []byte, restored io.ReadCloser, ok boo
 	if body == nil || body == http.NoBody {
 		return nil, http.NoBody, true
 	}
-	data, err := io.ReadAll(io.LimitReader(body, maxRewriteBody+1))
+	limit := maxRewriteBodyBytes()
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
 		return nil, body, false
 	}
-	if len(data) > maxRewriteBody {
+	if int64(len(data)) > limit {
 		return nil, &prefixedBody{Reader: io.MultiReader(bytes.NewReader(data), body), Closer: body}, false
 	}
 	_ = body.Close()
@@ -494,7 +504,8 @@ func evaluate(rule *Rule, url string) *http.Response {
 		if status == 0 {
 			status = http.StatusFound
 		}
-		return syntheticResponse(status, http.Header{"Location": {rule.Arg}}, "", "")
+		location := rule.expandRedirect(url)
+		return syntheticResponse(status, http.Header{"Location": {location}}, "", "")
 	case ActionEcho:
 		return echoResponse(rule)
 	}

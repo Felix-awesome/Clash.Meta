@@ -2,10 +2,13 @@ package mitm
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"net"
 	"runtime/debug"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/component/dialer"
@@ -47,34 +50,63 @@ func SetUpstreamDialer(fn func(network, addr string) (net.Conn, error)) {
 	global.dial = fn
 }
 
-// peekedConn replays the bytes buffered by Peek and then reads from the
-// underlying connection, so a connection that turns out not to need
-// interception continues to the tunnel unchanged.
-type peekedConn struct {
+var peekReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, maxClientHello)
+	},
+}
+
+// replayConn replays only the bytes consumed during sniffing and drops the
+// slice as soon as it is drained, avoiding pinning a 16 KiB bufio.Reader on
+// every non-MITM connection.
+type replayConn struct {
 	net.Conn
-	reader *bufio.Reader
+	buf []byte
 }
 
-func (c *peekedConn) Read(p []byte) (int, error) {
-	return c.reader.Read(p)
+func (c *replayConn) Read(p []byte) (int, error) {
+	if len(c.buf) > 0 {
+		n := copy(p, c.buf)
+		c.buf = c.buf[n:]
+		if len(c.buf) == 0 {
+			c.buf = nil
+		}
+		return n, nil
+	}
+	return c.Conn.Read(p)
 }
 
-// InterceptTunnel sniffs the TLS ClientHello of an opaque connection (a TUN or
-// redirect inbound), and when the SNI it carries is referenced by a rewrite
-// rule, takes over the connection to decrypt and rewrite it.
-//
-// hostPort is the destination the client connected to; only its port is used,
-// because the certificate must be issued for the name in the ClientHello, not
-// for the address. It returns the connection the caller should keep using and
-// whether it was handled: when handled is true the interceptor owns the
-// connection and it must not be touched again, otherwise the returned
-// connection replays whatever the peek consumed.
+func (c *replayConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *replayConn) ReaderReplaceable() bool {
+	return len(c.buf) == 0
+}
+
+func (c *replayConn) WriterReplaceable() bool {
+	return true
+}
+
+func releasePeekReader(conn net.Conn, reader *bufio.Reader) net.Conn {
+	n := reader.Buffered()
+	var saved []byte
+	if n > 0 {
+		peeked, _ := reader.Peek(n)
+		saved = append([]byte(nil), peeked...)
+	}
+	reader.Reset(nil)
+	peekReaderPool.Put(reader)
+	if len(saved) == 0 {
+		return conn
+	}
+	return &replayConn{Conn: conn, buf: saved}
+}
+
+// InterceptTunnel sniffs the TLS ClientHello or plain HTTP request at the head
+// of an opaque connection (a TUN or redirect inbound), and when the target host
+// is referenced by a rewrite rule, takes over the connection to decrypt/rewrite it.
 func InterceptTunnel(conn net.Conn, hostPort string) (next net.Conn, handled bool) {
-	// This runs on the goroutine that carries the connection, and on a device
-	// that goroutine belongs to the process the whole tunnel runs in: a panic
-	// raised by one malformed handshake would take every other connection with
-	// it and leave nothing behind but a stopped tunnel. The connection is
-	// dropped instead, and the stack is logged so the cause can be found.
 	defer func() {
 		if r := recover(); r != nil {
 			log.Errorln("[MITM] %s handshake sniff failed: %v\n%s", hostPort, r, debug.Stack())
@@ -88,20 +120,124 @@ func InterceptTunnel(conn net.Conn, hostPort string) (next net.Conn, handled boo
 		return conn, false
 	}
 
-	reader := bufio.NewReaderSize(conn, maxClientHello)
-	wrapped := &peekedConn{Conn: conn, reader: reader}
+	reader := peekReaderPool.Get().(*bufio.Reader)
+	reader.Reset(conn)
 
-	host, ok := sniffSNI(conn, reader)
-	if !ok || !set.ReferencesHost(host) {
-		return wrapped, false
+	if host, isTLS := sniffSNI(conn, reader); isTLS {
+		wrapped := releasePeekReader(conn, reader)
+		if !set.ReferencesHost(host) {
+			return wrapped, false
+		}
+		port := "443"
+		if _, p, err := net.SplitHostPort(hostPort); err == nil && p != "" {
+			port = p
+		}
+		newInterceptor(ca, set, engine, loader, dial).Hijack(wrapped, net.JoinHostPort(host, port))
+		return nil, true
 	}
 
-	port := "443"
-	if _, p, err := net.SplitHostPort(hostPort); err == nil && p != "" {
-		port = p
+	if host, isHTTP := sniffHTTPHost(conn, reader); isHTTP {
+		wrapped := releasePeekReader(conn, reader)
+		if !set.ReferencesHost(host) {
+			return wrapped, false
+		}
+		port := "80"
+		if _, p, err := net.SplitHostPort(hostPort); err == nil && p != "" {
+			port = p
+		}
+		target := host
+		if _, _, err := net.SplitHostPort(host); err != nil {
+			target = net.JoinHostPort(host, port)
+		}
+		newInterceptor(ca, set, engine, loader, dial).HijackHTTP(wrapped, target)
+		return nil, true
 	}
-	newInterceptor(ca, set, engine, loader, dial).Hijack(wrapped, net.JoinHostPort(host, port))
-	return nil, true
+
+	return releasePeekReader(conn, reader), false
+}
+
+// sniffHTTPHost checks whether the buffered stream begins with an HTTP/1.x
+// request and extracts the Host header without consuming the bytes.
+func sniffHTTPHost(conn net.Conn, reader *bufio.Reader) (string, bool) {
+	if reader.Buffered() == 0 {
+		return "", false
+	}
+	peeked, _ := reader.Peek(reader.Buffered())
+	if !looksLikeHTTPMethod(peeked) {
+		return "", false
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(peekTimeout)); err == nil {
+		defer conn.SetReadDeadline(time.Time{})
+	}
+	// Read up to 4 KiB looking for the Host header line.
+	const maxHTTPPeek = 4096
+	for size := len(peeked); size <= maxHTTPPeek; {
+		if host, found := extractHTTPHost(peeked); found {
+			return host, true
+		}
+		if bytes.Contains(peeked, []byte("\r\n\r\n")) || size == maxHTTPPeek {
+			return "", false
+		}
+		nextSize := size + 512
+		if nextSize > maxHTTPPeek {
+			nextSize = maxHTTPPeek
+		}
+		more, err := reader.Peek(nextSize)
+		if len(more) <= len(peeked) || err != nil {
+			if host, found := extractHTTPHost(more); found {
+				return host, true
+			}
+			return "", false
+		}
+		peeked = more
+		size = len(peeked)
+	}
+	return "", false
+}
+
+func looksLikeHTTPMethod(b []byte) bool {
+	for _, prefix := range [][]byte{
+		[]byte("GET "), []byte("POST "), []byte("PUT "),
+		[]byte("DELETE "), []byte("HEAD "), []byte("OPTIONS "), []byte("PATCH "),
+	} {
+		if len(b) >= len(prefix) && bytes.Equal(b[:len(prefix)], prefix) {
+			return true
+		}
+		if len(b) < len(prefix) && bytes.HasPrefix(prefix, b) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractHTTPHost(data []byte) (string, bool) {
+	idx := bytes.Index(data, []byte("\r\n"))
+	if idx < 0 {
+		return "", false
+	}
+	rest := data[idx+2:]
+	for len(rest) > 0 {
+		end := bytes.Index(rest, []byte("\r\n"))
+		if end < 0 {
+			return "", false
+		}
+		if end == 0 {
+			return "", false
+		}
+		line := string(rest[:end])
+		rest = rest[end+2:]
+		if len(line) > 5 && strings.EqualFold(line[:5], "host:") {
+			host := strings.TrimSpace(line[5:])
+			if h, _, err := net.SplitHostPort(host); err == nil {
+				host = h
+			}
+			if host != "" {
+				return host, true
+			}
+			return "", false
+		}
+	}
+	return "", false
 }
 
 // sniffSNI walks the handshake records at the head of the stream until the

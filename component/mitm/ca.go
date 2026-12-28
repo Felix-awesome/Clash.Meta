@@ -9,6 +9,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -18,6 +19,8 @@ import (
 	"time"
 )
 
+const maxLeafCertCache = 64
+
 // CA holds the root certificate authority used to sign per-host certificates
 // for TLS interception. A single CA is shared by the whole process so that a
 // device only has to trust one root certificate.
@@ -25,9 +28,9 @@ type CA struct {
 	mu           sync.Mutex
 	cert         *x509.Certificate
 	key          *ecdsa.PrivateKey
+	leafKey      *ecdsa.PrivateKey
 	certPEM      []byte
 	certCache    map[string]*x509.Certificate
-	keyCache     map[string]*ecdsa.PrivateKey
 	leafValidity time.Duration
 }
 
@@ -45,6 +48,14 @@ func NewCA() (*CA, error) {
 		return nil, err
 	}
 
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+
+	pubBytes, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	ski := sha1.Sum(pubBytes)
+
 	now := time.Now()
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -52,9 +63,10 @@ func NewCA() (*CA, error) {
 			CommonName:   "FlClashPlus MITM CA",
 			Organization: []string{"FlClashPlus"},
 		},
+		SubjectKeyId:          ski[:],
 		NotBefore:             now.Add(-time.Hour),
 		NotAfter:              now.AddDate(10, 0, 0),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
@@ -72,9 +84,9 @@ func NewCA() (*CA, error) {
 	return &CA{
 		cert:         cert,
 		key:          key,
+		leafKey:      leafKey,
 		certPEM:      pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		certCache:    make(map[string]*x509.Certificate),
-		keyCache:     make(map[string]*ecdsa.PrivateKey),
 		leafValidity: 24 * time.Hour * 30,
 	}, nil
 }
@@ -100,12 +112,17 @@ func LoadCA(certPEM, keyPEM []byte) (*CA, error) {
 		return nil, err
 	}
 
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+
 	return &CA{
 		cert:         cert,
 		key:          key,
+		leafKey:      leafKey,
 		certPEM:      certPEM,
 		certCache:    make(map[string]*x509.Certificate),
-		keyCache:     make(map[string]*ecdsa.PrivateKey),
 		leafValidity: 24 * time.Hour * 30,
 	}, nil
 }
@@ -134,12 +151,17 @@ func (ca *CA) leafFor(host string) (*x509.Certificate, *ecdsa.PrivateKey, error)
 	defer ca.mu.Unlock()
 
 	if cert, ok := ca.certCache[host]; ok {
-		return cert, ca.keyCache[host], nil
+		return cert, ca.leafKey, nil
 	}
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, nil, err
+	key := ca.leafKey
+	if key == nil {
+		var err error
+		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, nil, err
+		}
+		ca.leafKey = key
 	}
 
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
@@ -149,13 +171,14 @@ func (ca *CA) leafFor(host string) (*x509.Certificate, *ecdsa.PrivateKey, error)
 
 	now := time.Now()
 	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: host},
-		DNSNames:     []string{host},
-		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.Add(ca.leafValidity),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SerialNumber:   serial,
+		Subject:        pkix.Name{CommonName: host},
+		DNSNames:       []string{host},
+		AuthorityKeyId: ca.cert.SubjectKeyId,
+		NotBefore:      now.Add(-time.Hour),
+		NotAfter:       now.Add(ca.leafValidity),
+		KeyUsage:       x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:    []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 
 	if ip := net.ParseIP(host); ip != nil {
@@ -173,8 +196,10 @@ func (ca *CA) leafFor(host string) (*x509.Certificate, *ecdsa.PrivateKey, error)
 		return nil, nil, err
 	}
 
+	if len(ca.certCache) >= maxLeafCertCache {
+		clear(ca.certCache)
+	}
 	ca.certCache[host] = leaf
-	ca.keyCache[host] = key
 	return leaf, key, nil
 }
 

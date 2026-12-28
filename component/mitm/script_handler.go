@@ -59,7 +59,7 @@ func (h *ScriptHandler) RunScript(rule *Rule, req *http.Request, resp *http.Resp
 	if src == "" {
 		return nil, nil
 	}
-	return h.Engine.RunScript(src, req, resp)
+	return h.Engine.RunScriptStage(src, rule.Stage, req, resp)
 }
 
 // ServeMITM implements Handler. The rule walk decides when scripts run, so a
@@ -89,6 +89,9 @@ func doneToResponse(done map[string]interface{}) *http.Response {
 	// Only an explicit status asks for a reply; a script that just rewrites
 	// headers or a body leaves the exchange to the origin.
 	rawStatus, hasStatus := done["status"]
+	if !hasStatus {
+		rawStatus, hasStatus = done["statusCode"]
+	}
 	if !hasStatus {
 		return nil
 	}
@@ -157,6 +160,11 @@ func applyDoneToResponse(resp *http.Response, done map[string]interface{}) {
 		return
 	}
 	if v, ok := done["status"]; ok {
+		if n, isNumber := statusFrom(v); isNumber {
+			resp.StatusCode = n
+			resp.Status = strconv.Itoa(n) + " " + http.StatusText(n)
+		}
+	} else if v, ok := done["statusCode"]; ok {
 		if n, isNumber := statusFrom(v); isNumber {
 			resp.StatusCode = n
 			resp.Status = strconv.Itoa(n) + " " + http.StatusText(n)
